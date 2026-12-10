@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "collectibles-highlighter"
+dll = "viper_collectibles_highlighter.dll"
+name = "Collectibles Highlighter"
+description = "Highlights nearby pickups with minimap blips and spinning 3D beacons, now sorted by the game's own item data into categories: Weapons & Ammo (red), Collectibles (yellow), Consumables (green), Magazines & Books (blue), Cash & Valuables (pink), Junk & Props (off by default) and Unidentified. Each category has its own toggle and color (F10 > Categories & Colors), saved between sessions. Scan radius 50-500 m, nearest-item list, waypoints and teleport."
+license = "GPL-3.0-or-later"
+abi = 2
