@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.3
+
+- Fix: weapons could show as blue pips. When a pickup's data names more than one item, the mod could take
+  the wrong one (on a tie it took the last), so a weapon that comes with a magazine could be sorted into
+  Magazines & Books (blue). A weapon among them now always wins, ties go to the first, and parts and ammo
+  ("Extended Magazine", "Suppressor") count as Weapons & Ammo.
+- Fix: White items (Unidentified, and Junk when turned on) showed blue pips with white 3D markers. White
+  used the game's "neutral" pip style, which takes the game's friendly blue. The game has no white pip, so
+  White items now get the game's plain pip colour on the map.
+- Built on VIper framework 8711262f.
+
 ## v0.2.2
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).

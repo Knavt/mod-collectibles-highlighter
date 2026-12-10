@@ -1,4 +1,4 @@
-//! Collectibles Highlighter (`collectibles-highlighter` v0.2.0): scans nearby pickups,
+//! Collectibles Highlighter (`collectibles-highlighter` v0.2.3): scans nearby pickups,
 //! collectibles, and loot objects within a configurable radius and highlights them with
 //! 3D world beacon markers, minimap blips, and an in-game locator menu.
 //!
@@ -7,7 +7,8 @@
 //! registry) gives the item's type, whether it is a weapon, and its display name. Categories:
 //! Weapons & Ammo (red), Collectibles (yellow), Consumables (green), Magazines & Books (blue),
 //! Cash & Valuables (pink), Junk & Props (white, off by default) and Unidentified (white). Each
-//! has its own toggle and colour (blips and 3D markers), saved between sessions.
+//! has its own toggle and colour (blips and 3D markers), saved between sessions. The map has no
+//! white pip: White items get the game's plain pip colour on the map.
 //!
 //! Default key (rebindable in VIper's Key Bindings tab or `mods/viper_collectibles_highlighter.toml`):
 //! - **F10**: Open the Collectibles Highlighter menu
@@ -31,7 +32,7 @@ use core::cell::RefCell;
 
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::scene3d::{self, Instance, SceneCamera, MAX_INSTANCES};
-use viper::{Blip, BlipType, Flow, Game, Item, Key, Mod, Result, TaskId, Vec3};
+use viper::{Blip, BlipType, Flow, Game, Item, ItemInfo, Key, Mod, Result, TaskId, Vec3};
 use viper_rt::engine;
 use viper_rt::layout::game as g_layout;
 use viper_rt::link::game_addr;
@@ -40,7 +41,7 @@ use viper_rt::sys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.2";
+const MOD_VERSION: &str = "0.2.3";
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_ITEM: u32 = 1;
@@ -162,16 +163,29 @@ const COLOR_RGBA: [[[f32; 4]; 3]; COLOR_COUNT] = [
     [[0.95, 0.95, 0.95, 1.0], [0.70, 0.70, 0.72, 1.0], [1.0, 1.0, 1.0, 1.0]],
 ];
 
-fn color_blip_style(color: usize) -> BlipType {
+/// The blip style that gives a map pip this colour, `None` for White.
+///
+/// The `BLIP_STYLE_DEBUG_*` styles carry the game's `COLOR_RED` / `COLOR_YELLOW` / `COLOR_GREEN` /
+/// `COLOR_BLUE` / `COLOR_PINK` (read from the game's blip table). The game has no white style:
+/// `BLIP_STYLE_NEUTRAL` (used for White up to 0.2.2) inherits `COLOR_FRIENDLY` from its parent,
+/// the game's blue, so White pickups showed blue pips. White now layers no colour style.
+fn color_blip_style(color: usize) -> Option<BlipType> {
     match color {
-        COLOR_RED => BlipType::RED,
-        COLOR_YELLOW => BlipType::YELLOW,
-        COLOR_GREEN => BlipType::GREEN,
-        COLOR_BLUE => BlipType::BLUE,
-        COLOR_PINK => BlipType::PINK,
-        _ => BlipType::NEUTRAL,
+        COLOR_RED => Some(BlipType::RED),
+        COLOR_YELLOW => Some(BlipType::YELLOW),
+        COLOR_GREEN => Some(BlipType::GREEN),
+        COLOR_BLUE => Some(BlipType::BLUE),
+        COLOR_PINK => Some(BlipType::PINK),
+        _ => None,
     }
 }
+
+/// Weapon parts and ammo sold or dropped as items ("Extended Magazine" is not reading matter).
+const WEAPON_PART_WORDS: &[&str] = &[
+    "ammo", "rounds", "shell", "cartridge", "magazine clip", "grenade", "molotov", "explosive",
+    "extended mag", "drum mag", "box mag", "extended clip", "suppressor", "silencer", "scope",
+    "muzzle", "compensator", "weapon",
+];
 
 /// Classifies an item from what the game says about it: weapon flag, type hash and display name.
 /// `consumable_kind` is the type hash the game gives consumables (learned from body armour).
@@ -190,7 +204,7 @@ fn classify_item(
     }
     let n = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
-    if has(&["ammo", "rounds", "shell", "cartridge", "magazine clip", "grenade", "molotov", "explosive"]) {
+    if has(WEAPON_PART_WORDS) {
         return Category::Weapons;
     }
     if has(&["magazine", "book", "comic", "newspaper", "journal", "zine", "novel", "manual", "pamphlet", "flyer", "letter", "note"]) {
@@ -208,6 +222,24 @@ fn classify_item(
         return Category::Consumables;
     }
     Category::Junk
+}
+
+/// Which of a pickup's item references is the pickup itself. A component can name more than one
+/// item (a weapon and its parts or ammo: a "Magazine" taken for the pickup sorts a weapon into
+/// Magazines & Books, a blue pip), so a weapon wins outright. Otherwise the offset that held the item most
+/// often across pickups wins, and a tie goes to the lowest offset (it went to the last one).
+fn pick_pickup_item(infos: &[(usize, ItemInfo)], offset_hits: &BTreeMap<usize, u32>) -> Option<usize> {
+    if let Some(i) = infos.iter().position(|(_, info)| info.is_weapon) {
+        return Some(i);
+    }
+    let mut best: Option<(usize, u32, usize)> = None; // (index, votes, offset)
+    for (i, (off, _)) in infos.iter().enumerate() {
+        let votes = offset_hits.get(off).copied().unwrap_or(0);
+        if best.is_none_or(|(_, bv, bo)| votes > bv || (votes == bv && *off < bo)) {
+            best = Some((i, votes, *off));
+        }
+    }
+    best.map(|b| b.0)
 }
 
 /// What a pickup was classified as (cached per live pickup).
@@ -393,13 +425,12 @@ impl State {
         self.pickup_comp_fn
     }
 
-    /// Finds the item definition a pickup refers to: the component's 4-byte fields are matched
-    /// against the game's item registry (only real item hashes resolve). When several fields
-    /// resolve, the offset that held the item hash most often across pickups wins.
-    fn pickup_item(&mut self, obj_addr: usize) -> Option<u32> {
+    /// Every item definition a pickup's component refers to: its 4-byte fields matched against
+    /// the game's item registry (only real item hashes resolve), as `(offset, hash)`.
+    fn pickup_items(&mut self, obj_addr: usize) -> Vec<(usize, u32)> {
         let f = self.pickup_comp_fn();
         if f == 0 {
-            return None;
+            return Vec::new();
         }
         // SAFETY: `f` is the verified PICKUP_COMPONENT; `obj_addr` is a live object from the pool.
         let comp = unsafe {
@@ -407,11 +438,13 @@ impl State {
             get(engine::entity_id(obj_addr))
         };
         if comp == 0 {
-            return None;
+            return Vec::new();
         }
-        let region = sys::query(comp)?;
+        let Some(region) = sys::query(comp) else {
+            return Vec::new();
+        };
         if !region.readable() {
-            return None;
+            return Vec::new();
         }
         let end = (comp + PICKUP_SCAN_BYTES).min(region.base + region.size);
         let mut hits: Vec<(usize, u32)> = Vec::new();
@@ -419,17 +452,12 @@ impl State {
         while comp + off + 4 <= end {
             // SAFETY: inside the readable region checked above.
             let v = unsafe { engine::rd::<u32>(comp + off) };
-            if v > 0xFFFF && v != u32::MAX && engine::item_def(v).is_some() {
+            if v > 0xFFFF && v != u32::MAX && engine::item_def(v).is_some() && !hits.iter().any(|h| h.1 == v) {
                 hits.push((off, v));
             }
             off += 4;
         }
-        let best = hits
-            .iter()
-            .max_by_key(|(o, _)| self.offset_hits.get(o).copied().unwrap_or(0))
-            .copied()?;
-        *self.offset_hits.entry(best.0).or_insert(0) += 1;
-        Some(best.1)
+        hits
     }
 
     fn classify(&mut self, g: &Game<'_>, key: EntityKey, obj_addr: usize) -> Classified {
@@ -439,7 +467,16 @@ impl State {
         if self.consumable_kind.is_none() {
             self.consumable_kind = g.item_info(Item::BODY_ARMOR).map(|i| i.kind);
         }
-        let c = match self.pickup_item(obj_addr).and_then(|h| g.item_info(Item::from_hash(h))) {
+        let infos: Vec<(usize, ItemInfo)> = self
+            .pickup_items(obj_addr)
+            .into_iter()
+            .filter_map(|(off, h)| g.item_info(Item::from_hash(h)).map(|i| (off, i)))
+            .collect();
+        let pick = pick_pickup_item(&infos, &self.offset_hits);
+        if let Some(i) = pick {
+            *self.offset_hits.entry(infos[i].0).or_insert(0) += 1;
+        }
+        let c = match pick.map(|i| &infos[i].1) {
             Some(info) => {
                 let name = info.name.clone().unwrap_or_default();
                 let category = classify_item(info.item.hash(), info.is_weapon, info.kind, self.consumable_kind, &name);
@@ -602,8 +639,12 @@ impl State {
             let color = self.cat_color[item.category.idx()];
             if let Some(existing) = self.blips.get_mut(&item.key) {
                 if existing.color != color {
-                    let _ = g.set_blip_style(existing.blip, color_blip_style(existing.color), false);
-                    let _ = g.set_blip_style(existing.blip, color_blip_style(color), true);
+                    if let Some(old) = color_blip_style(existing.color) {
+                        let _ = g.set_blip_style(existing.blip, old, false);
+                    }
+                    if let Some(new) = color_blip_style(color) {
+                        let _ = g.set_blip_style(existing.blip, new, true);
+                    }
                     existing.color = color;
                 }
                 if existing.flashing != want_flash {
@@ -621,7 +662,9 @@ impl State {
             }
 
             if let Ok(blip) = g.add_blip(BlipType::OBJECTIVE, item.pos) {
-                let _ = g.set_blip_style(blip, color_blip_style(color), true);
+                if let Some(style) = color_blip_style(color) {
+                    let _ = g.set_blip_style(blip, style, true);
+                }
                 if want_flash {
                     let _ = g.set_blip_style(blip, BlipType::FLASH, true);
                 }
@@ -870,7 +913,7 @@ impl HighlighterMenu {
             rows.push(
                 Row::action(format!("   {} color", c.label()))
                     .detail(COLOR_NAMES[st.cat_color[c.idx()]])
-                    .description("Cycle the blip and 3D marker color: Red, Yellow, Green, Blue, Pink, White"),
+                    .description("Cycle the blip and 3D marker color: Red, Yellow, Green, Blue, Pink, White (no white map pip: plain pip)"),
             );
         }
         Page::new(PAGE_CATS, "Categories & Colors", rows)
@@ -1453,5 +1496,51 @@ mod tests {
             assert_eq!(&glb[0..4], b"glTF");
             assert_eq!(u32::from_le_bytes([glb[8], glb[9], glb[10], glb[11]]) as usize, glb.len());
         }
+    }
+
+    fn info(hash: u32, is_weapon: bool) -> ItemInfo {
+        ItemInfo { item: Item::from_hash(hash), kind: 0x2222, is_weapon, name: None }
+    }
+
+    #[test]
+    fn weapon_reference_wins_over_its_parts() {
+        // A weapon pickup's component: a part ("Extended Magazine") and ammo before the weapon.
+        let infos = [(0x10, info(0xA, false)), (0x18, info(0xB, false)), (0x40, info(0xC, true))];
+        let mut votes = BTreeMap::new();
+        votes.insert(0x10, 50);
+        assert_eq!(pick_pickup_item(&infos, &votes), Some(2));
+    }
+
+    #[test]
+    fn votes_then_lowest_offset() {
+        let infos = [(0x10, info(0xA, false)), (0x40, info(0xB, false))];
+        assert_eq!(pick_pickup_item(&infos, &BTreeMap::new()), Some(0));
+        let mut votes = BTreeMap::new();
+        votes.insert(0x40, 3);
+        assert_eq!(pick_pickup_item(&infos, &votes), Some(1));
+        assert_eq!(pick_pickup_item(&[], &votes), None);
+    }
+
+    #[test]
+    fn weapon_parts_are_weapons_not_reading() {
+        let cons = Some(0x1111_1111);
+        assert_eq!(classify_item(9, false, 0x2222, cons, "Extended Magazine"), Category::Weapons);
+        assert_eq!(classify_item(10, false, 0x2222, cons, "Drum Magazine"), Category::Weapons);
+        assert_eq!(classify_item(11, false, 0x2222, cons, "Suppressor"), Category::Weapons);
+        assert_eq!(classify_item(12, false, 0x2222, cons, "Car Magazine"), Category::Reading);
+    }
+
+    #[test]
+    fn blip_colour_matches_marker_colour() {
+        assert_eq!(color_blip_style(COLOR_RED), Some(BlipType::RED));
+        assert_eq!(color_blip_style(COLOR_YELLOW), Some(BlipType::YELLOW));
+        assert_eq!(color_blip_style(COLOR_GREEN), Some(BlipType::GREEN));
+        assert_eq!(color_blip_style(COLOR_BLUE), Some(BlipType::BLUE));
+        assert_eq!(color_blip_style(COLOR_PINK), Some(BlipType::PINK));
+        // NEUTRAL inherits the game's friendly blue: never used for White.
+        assert_eq!(color_blip_style(COLOR_WHITE), None);
+        assert_eq!(Category::Valuables.default_color(), COLOR_PINK);
+        assert_eq!(Category::Junk.default_color(), COLOR_WHITE);
+        assert_eq!(Category::Unidentified.default_color(), COLOR_WHITE);
     }
 }
