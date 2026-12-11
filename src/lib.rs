@@ -41,7 +41,7 @@ use viper_rt::sys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.6";
+const MOD_VERSION: &str = "0.2.7";
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_ITEM: u32 = 1;
