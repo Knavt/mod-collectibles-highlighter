@@ -1,4 +1,4 @@
-//! Collectibles Highlighter (`collectibles-highlighter` v0.2.3): scans nearby pickups,
+//! Collectibles Highlighter (`collectibles-highlighter` v0.2.6): scans nearby pickups,
 //! collectibles, and loot objects within a configurable radius and highlights them with
 //! 3D world beacon markers, minimap blips, and an in-game locator menu.
 //!
@@ -41,7 +41,7 @@ use viper_rt::sys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.5";
+const MOD_VERSION: &str = "0.2.6";
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_ITEM: u32 = 1;
@@ -75,8 +75,22 @@ const MAX_LISTED_ITEMS: usize = 40;
 /// with other 3D mods: `MARKER_MESH_SLOT_BASE + colour index`.
 const MARKER_MESH_SLOT_BASE: u32 = 50;
 
-/// Bytes of a pickup component searched for the item definition hash it refers to.
-const PICKUP_SCAN_BYTES: usize = 0x200;
+/// Size of one pickup component (the game keeps them back to back, 0x1B0 apart). Up to 0.2.5 the
+/// mod read 0x200 bytes, the next pickup's component included, so a pickup with no item of its own
+/// took its neighbour's (a world prop listed as "Revolver Ammo").
+const PICKUP_COMP_BYTES: usize = 0x1B0;
+/// The pickup definition hash in a pickup component (logged for Unidentified pickups). Item
+/// pickups name their item at +0x38; definition `0x9472BBB4` is a placed world object (a machete,
+/// a gas can, and props) that names no item.
+const PICKUP_COMP_TYPE: usize = 0x14;
+/// Item records: the 64-bit model hash of the item's world object (a weapon's: the same hash the
+/// placed weapon has).
+const ITEMDEF_REC_MODEL: usize = 0x20;
+/// The item type ammo shares ("Pistol Ammo", "Molotov" refills, a gas can's fuel, which has no
+/// name). Read from the game's item records, 2026-12-11.
+const ITEM_KIND_AMMO: u32 = 0x125B_4637;
+/// The most Unidentified pickups logged per session (each once).
+const MAX_UNIDENTIFIED_LOGGED: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Categories & colours
@@ -196,7 +210,7 @@ fn classify_item(
     consumable_kind: Option<u32>,
     name: &str,
 ) -> Category {
-    if is_weapon {
+    if is_weapon || kind == ITEM_KIND_AMMO {
         return Category::Weapons;
     }
     if item_hash == Item::CURRENCY_CASH.hash() {
@@ -299,6 +313,13 @@ struct State {
     pickup_comp_fn: usize,
     pickup_comp_checked: bool,
     logged_offsets: bool,
+    /// World model hash -> item hash, from the game's item records (built on first use).
+    model_items: Option<BTreeMap<u64, (u32, bool)>>,
+    /// Unidentified pickups already logged: (model, position in 1 m).
+    logged_unidentified: Vec<(u64, [i32; 3])>,
+    /// `collectibles_highlighter.debug = true` in the mod's store: log every classification.
+    debug: bool,
+    shown_sig: u64,
     /// Focused item key (gets a flashing pink/objective blip when selected).
     focused_key: Option<EntityKey>,
 
@@ -341,6 +362,10 @@ impl State {
             pickup_comp_fn: 0,
             pickup_comp_checked: false,
             logged_offsets: false,
+            model_items: None,
+            logged_unidentified: Vec::new(),
+            debug: false,
+            shown_sig: 0,
             focused_key: None,
             detected: Vec::new(),
             blips: BTreeMap::new(),
@@ -373,6 +398,9 @@ impl State {
         }
         if let Some(v) = store.get_bool("collectibles_highlighter.show_markers_3d") {
             self.show_markers_3d = v;
+        }
+        if let Some(v) = store.get_bool("collectibles_highlighter.debug") {
+            self.debug = v;
         }
         if let Some(v) = store.get_bool("collectibles_highlighter.flash_blips") {
             self.flash_blips = v;
@@ -426,11 +454,12 @@ impl State {
     }
 
     /// Every item definition a pickup's component refers to: its 4-byte fields matched against
-    /// the game's item registry (only real item hashes resolve), as `(offset, hash)`.
-    fn pickup_items(&mut self, obj_addr: usize) -> Vec<(usize, u32)> {
+    /// the game's item registry (only real item hashes resolve), as `(offset, hash)`, and the
+    /// pickup type hash (0 if unread).
+    fn pickup_items(&mut self, obj_addr: usize) -> (Vec<(usize, u32)>, u32) {
         let f = self.pickup_comp_fn();
         if f == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         // SAFETY: `f` is the verified PICKUP_COMPONENT; `obj_addr` is a live object from the pool.
         let comp = unsafe {
@@ -438,15 +467,21 @@ impl State {
             get(engine::entity_id(obj_addr))
         };
         if comp == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let Some(region) = sys::query(comp) else {
-            return Vec::new();
+            return (Vec::new(), 0);
         };
         if !region.readable() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
-        let end = (comp + PICKUP_SCAN_BYTES).min(region.base + region.size);
+        let end = (comp + PICKUP_COMP_BYTES).min(region.base + region.size);
+        let kind = if comp + PICKUP_COMP_TYPE + 4 <= end {
+            // SAFETY: inside the readable region checked above.
+            unsafe { engine::rd::<u32>(comp + PICKUP_COMP_TYPE) }
+        } else {
+            0
+        };
         let mut hits: Vec<(usize, u32)> = Vec::new();
         let mut off = 0usize;
         while comp + off + 4 <= end {
@@ -457,18 +492,28 @@ impl State {
             }
             off += 4;
         }
-        hits
+        (hits, kind)
     }
 
-    fn classify(&mut self, g: &Game<'_>, key: EntityKey, obj_addr: usize) -> Classified {
+    /// The item whose world model is `model`: placed weapons name no item in their pickup
+    /// component, but the item records give each weapon's model.
+    fn model_item(&mut self, model: u64) -> Option<u32> {
+        if model == 0 {
+            return None;
+        }
+        let map = self.model_items.get_or_insert_with(build_model_items);
+        map.get(&model).map(|e| e.0)
+    }
+
+    fn classify(&mut self, g: &Game<'_>, key: EntityKey, obj_addr: usize, model_hash: u64, pos: Vec3) -> Classified {
         if let Some(c) = self.classified.get(&key) {
             return c.clone();
         }
         if self.consumable_kind.is_none() {
             self.consumable_kind = g.item_info(Item::BODY_ARMOR).map(|i| i.kind);
         }
-        let infos: Vec<(usize, ItemInfo)> = self
-            .pickup_items(obj_addr)
+        let (refs, pickup_type) = self.pickup_items(obj_addr);
+        let infos: Vec<(usize, ItemInfo)> = refs
             .into_iter()
             .filter_map(|(off, h)| g.item_info(Item::from_hash(h)).map(|i| (off, i)))
             .collect();
@@ -476,7 +521,14 @@ impl State {
         if let Some(i) = pick {
             *self.offset_hits.entry(infos[i].0).or_insert(0) += 1;
         }
-        let c = match pick.map(|i| &infos[i].1) {
+        // The item the pickup's model is the world object of: a weapon placed in the world.
+        let by_model = self.model_item(model_hash).and_then(|h| g.item_info(Item::from_hash(h)));
+        let chosen = match (pick.map(|i| &infos[i].1), by_model.as_ref()) {
+            (_, Some(m)) if m.is_weapon => Some(m),
+            (Some(i), _) => Some(i),
+            (None, m) => m,
+        };
+        let c = match chosen {
             Some(info) => {
                 let name = info.name.clone().unwrap_or_default();
                 let category = classify_item(info.item.hash(), info.is_weapon, info.kind, self.consumable_kind, &name);
@@ -492,6 +544,26 @@ impl State {
                 name: String::new(),
             },
         };
+        if c.category == Category::Unidentified || self.debug {
+            let spot = (model_hash, [pos.x as i32, pos.y as i32, pos.z as i32]);
+            let new = self.logged_unidentified.len() < MAX_UNIDENTIFIED_LOGGED && !self.logged_unidentified.contains(&spot);
+            if new {
+                self.logged_unidentified.push(spot);
+            }
+            if new || self.debug {
+                viper::log!(
+                    "collectibles-highlighter v{MOD_VERSION}: {} pickup: model={:#018x} pickup_type={:#010x} item={:#010x} '{}' pos=({:.1}, {:.1}, {:.1})",
+                    c.category.label(),
+                    model_hash,
+                    pickup_type,
+                    c.item_hash,
+                    c.name,
+                    pos.x,
+                    pos.y,
+                    pos.z
+                );
+            }
+        }
         self.classified.insert(key, c.clone());
         if !self.logged_offsets && self.classified.len() >= 12 {
             self.logged_offsets = true;
@@ -572,12 +644,12 @@ impl State {
             };
             let key = (obj.address(), obj.slot());
             seen.push(key);
-            let class = self.classify(g, key, obj.address());
+            let model_hash = obj.model().map(|m| m.hash()).unwrap_or(0);
+            let class = self.classify(g, key, obj.address(), model_hash, pos);
             if !self.cat_on[class.category.idx()] {
                 continue;
             }
             let dist = my_pos.distance(pos);
-            let model_hash = obj.model().map(|m| m.hash()).unwrap_or(0);
             let name = if class.name.is_empty() {
                 short_item_label(model_hash)
             } else {
@@ -741,9 +813,39 @@ impl State {
             self.scan_pickups(g);
             self.sync_blips(g);
             self.last_scan_ms = now;
+            if self.debug {
+                self.log_shown();
+            }
         }
 
         self.render_3d_markers(g, now);
+    }
+
+    /// Debug: what is shown, one line per item, whenever the set changes.
+    fn log_shown(&mut self) {
+        let mut sig: u64 = self.detected.len() as u64;
+        for d in &self.detected {
+            sig = sig.wrapping_mul(31).wrapping_add(d.key.0 as u64 ^ ((d.category as u64) << 56));
+        }
+        sig ^= self.cat_on.iter().fold(0u64, |a, &b| a << 1 | b as u64) << 48;
+        if sig == self.shown_sig {
+            return;
+        }
+        self.shown_sig = sig;
+        viper::log!("collectibles-highlighter: SHOWN {} item(s), categories on {:?}", self.detected.len(), self.cat_on);
+        for d in &self.detected {
+            viper::log!(
+                "collectibles-highlighter: SHOWN '{}' [{}] colour={} blip={} model={:#018x} pos=({:.1}, {:.1}, {:.1})",
+                d.name,
+                d.category.label(),
+                COLOR_NAMES[self.cat_color[d.category.idx()]],
+                self.blips.get(&d.key).map(|b| COLOR_NAMES[b.color]).unwrap_or("none"),
+                d.model_hash,
+                d.pos.x,
+                d.pos.y,
+                d.pos.z
+            );
+        }
     }
 
     fn force_rescan(&mut self, g: &Game<'_>) {
@@ -755,6 +857,41 @@ impl State {
     }
 }
 
+/// World model hash -> item hash for every item record that names a model (weapons: the model a
+/// placed weapon has). Empty if the registry can't be read.
+fn build_model_items() -> BTreeMap<u64, (u32, bool)> {
+    let mut map = BTreeMap::new();
+    // SAFETY: the registry global is pinned by verified sites (`ITEMDEF_FIND`); the entry array is
+    // checked readable before any record is read.
+    unsafe {
+        let reg = engine::rd::<usize>(game_addr(g_layout::ITEMDEF_REGISTRY));
+        if reg == 0 || !sys::query(reg).is_some_and(|r| r.readable()) {
+            return map;
+        }
+        let entries = engine::rd::<usize>(reg + g_layout::ITEMDEF_ENTRIES);
+        let count = engine::rd::<u16>(reg + g_layout::ITEMDEF_COUNT) as usize;
+        let len = count * g_layout::ITEMDEF_ENTRY_SIZE;
+        if entries == 0 || !sys::query(entries).is_some_and(|r| r.readable() && entries + len <= r.base + r.size) {
+            return map;
+        }
+        for i in 0..count {
+            let rec = entries + i * g_layout::ITEMDEF_ENTRY_SIZE + g_layout::ITEMDEF_ENTRY_REC;
+            let model = engine::rd::<u64>(rec + ITEMDEF_REC_MODEL);
+            if model > u32::MAX as u64 {
+                // Several records can share a model: a weapon among them wins, else the first.
+                let hash = engine::rd::<u32>(rec + g_layout::ITEMDEF_REC_HASH);
+                let weapon = engine::rd::<u32>(rec + g_layout::ITEMDEF_REC_TYPE) == g_layout::ITEM_TYPE_WEAPON;
+                let e = map.entry(model).or_insert((hash, weapon));
+                if weapon && !e.1 {
+                    *e = (hash, weapon);
+                }
+            }
+        }
+        viper::log!("collectibles-highlighter v{MOD_VERSION}: {} item models from {count} item records", map.len());
+    }
+    map
+}
+
 fn category_description(c: Category) -> &'static str {
     match c {
         Category::Weapons => "Guns, melee weapons, ammo and explosives lying in the world",
@@ -763,7 +900,7 @@ fn category_description(c: Category) -> &'static str {
         Category::Reading => "Magazines, books, comics and notes",
         Category::Valuables => "Cash, jewellery and other valuables",
         Category::Junk => "Everyday props the game lets you pick up (balls, tools, bottles...). Off by default",
-        Category::Unidentified => "Pickups whose item data could not be read",
+        Category::Unidentified => "Pickups the game names no item for (logged to the mod's log with model and position)",
     }
 }
 
@@ -1476,6 +1613,12 @@ mod tests {
         assert_eq!(classify_item(6, false, 0x1111_1111, cons, "Something"), Category::Consumables);
         assert_eq!(classify_item(7, false, 0x2222, cons, "Beer"), Category::Consumables);
         assert_eq!(classify_item(8, false, 0x2222, cons, "Basketball"), Category::Junk);
+    }
+
+    #[test]
+    fn nameless_ammo_is_weapons_not_junk() {
+        // A gas can's fuel: the ammo item type, no name.
+        assert_eq!(classify_item(0x7E2C_AA45, false, ITEM_KIND_AMMO, Some(0x2222), ""), Category::Weapons);
     }
 
     #[test]

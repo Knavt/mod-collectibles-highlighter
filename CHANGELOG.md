@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.6
+
+- Fix: weapons lying in the world (a machete, a gas can...) showed as Unidentified, so
+  they kept the Unidentified colour and stayed on the map with Weapons & Ammo turned off. The game
+  names no item in a placed weapon's pickup data; the mod now looks the weapon up by its model in the
+  game's item list, so it is sorted as Weapons & Ammo and the Weapons switch hides it.
+- Fix: a pickup could take its neighbour's item (a prop listed as "Revolver Ammo"): the mod read past
+  the end of the pickup's own data.
+- Fix: ammo the game gives no name (a gas can's fuel) went to Junk & Props; ammo is Weapons & Ammo.
+- Pickups the game really names no item for stay Unidentified, and each one is now written to the
+  mod's log once (model, pickup type, position), so reports can tell what they are.
+
 ## v0.2.5
 
 - **Controller menus work alongside every other mod**: **L3 + R3** opens the newest mod's "VIper Mods" picker even when older mods are installed, and while any mod menu is open the game gets no controller or menu-key input at all (B no longer punches, D-pad up no longer opens the phone) until you let go of the buttons. Native DualSense under every runtime, LARP included (VIper 707533a1).
