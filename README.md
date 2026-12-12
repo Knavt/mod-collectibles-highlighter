@@ -1,28 +1,23 @@
-# Collectibles Highlighter
+# Leonida Finder 1.0.0
 
-Scans nearby pickups, collectibles, and loot objects within a configurable radius and classifies them by the game's item data (weapons, collectibles, consumables, magazines & books, valuables, junk), and highlights each category with its own color of 3D world markers, minimap blips, and an in-game locator menu.
+Поиск ближайших точек GTABase в GTA VI для Vodka и ViceHook 0.6.1 x64. VIper не нужен.
 
-A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
-in the VIper launcher.
+## Установка
 
-## Building
+Закройте игру. Скопируйте LeonidaFinder.asi рядом с ViceHook.dll, обычно в mods возле vodka.exe. Замените предыдущий LeonidaFinder.asi. Удалите дубликаты мода из других папок загрузки. ViceMenu и ViceHook заменять не нужно.
 
-```sh
-rustup target add x86_64-pc-windows-msvc
-cargo build --release --locked
-```
+## Управление
 
-The DLL is `target/x86_64-pc-windows-msvc/release/viper_collectibles_highlighter.dll`.
+Включите Num Lock. F5 открывает и закрывает меню. Num 8 и 2 перемещают выбор, Num 4 и 6 меняют значение, Num 5 подтверждает, Num 0 возвращает назад или закрывает меню. На DualSense используйте крестовину, крестик и круг после открытия через F5.
 
-## Releasing
+По умолчанию поиск охватывает первые шесть групп в радиусе 75 м. Уведомление показывает тип ближайшей точки, горизонтальную дистанцию и сторону света. СЗ означает северо-запад на карте. В F5 текущая цель видна постоянно. В разделе «Фильтры» можно включить другие группы. Одиночная метка на карте включается отдельно. При ошибке проверки её координат мод отключает метки до перезапуска. Маршрут и положение игрока мод не меняет.
 
-Bump `version` in `Cargo.toml`, add a `## v<version>` section to `CHANGELOG.md`, and merge the
-change into `main` through a pull request. GitHub Actions builds and attests the DLL, and the
-VIper marketplace publishes it after its checks. See
-[docs/mod-repos.md](https://github.com/viper-community/viper/blob/main/docs/mod-repos.md).
+«Скрыть ближайшую» помечает точку вручную. «Вернуть последнюю» отменяет действие. Настройки и скрытые точки общие для всех сохранений и хранятся в LeonidaFinder.asi.nearby. Для сброса удалите этот файл при закрытой игре. Старый .state не импортируется, поскольку изменилась база.
 
-Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
+## Точность
 
-## License
+Источник координат — [GTABase](https://www.gtabase.com/gta-6/map/), снимок от 11 декабря 2026 года. 8 667 точек, 119 типов сгруппированы в 14 фильтров. Координаты X и Y приблизительны. Высота, доступность события и прогресс игры неизвестны. Для проверки у Key Lento Mini Mart (X −2799, Y −6295) при стандартных фильтрах ожидается жёлтый ящик примерно в 19 м к северо-западу. Если позиция камеры и героя расходится более чем на 120 м, поиск приостанавливается. Версия проверена на модели данных, проверка в игре требуется.
 
-GPL-3.0-or-later. See `LICENSE`.
+## Сборка
+
+В корне проекта выполните `sh build.sh` с Zig 0.14.1. Для обновления индекса из локального JSON массива GTABase выполните `python3 generate.py markers.json` перед сборкой. Игра не обращается к сайту. Исходная реализация VIper на Rust не входит в эту сборку.

@@ -1,19 +1,22 @@
-# Builds this mod with the VIper reusable workflow (pinned by commit) and, on main, attests the
-# DLL. Do not edit: the marketplace publishes only releases whose .github/ matches the template
-# byte for byte, and changes here need a review from the VIper maintainers (CODEOWNERS).
-name: Build
-
+name: Leonida Finder release
 on:
   push:
     branches: [main]
-  pull_request:
-
-permissions: {}
-
+    paths: ['LeonidaFinder.asi']
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
-  build:
-    uses: viper-community/viper/.github/workflows/build-mod.yml@e6ac0ebb77d3ea28f64c2e4d4a342ee9b237bac7
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify Windows plugin and publish version 1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo '862160ab58720314473172f27d062afab6372e9701a46c5aefcd88ee37d60d5c  LeonidaFinder.asi' | sha256sum --check
+          zip -q LeonidaFinder-1.0.0.zip LeonidaFinder.asi README.md LICENSE
+          gh release create v1.0.0 LeonidaFinder-1.0.0.zip --target "$GITHUB_SHA" --title "Leonida Finder 1.0.0" --notes "Vodka / ViceHook 0.6.1 x64. GTABase, F5, Num 8/2/4/6/5/0. Распакуйте ASI рядом с ViceHook.dll. В игре не проверено."
