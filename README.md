@@ -1,4 +1,4 @@
-# Leonida Finder 1.0.0
+# Leonida Finder 1.0.1
 
 Поиск ближайших точек GTABase в GTA VI для Vodka и ViceHook 0.6.1 x64. VIper не нужен.
 

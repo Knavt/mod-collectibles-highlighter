@@ -19,7 +19,7 @@ API void keyboardHandlerRegister(Key); API void keyboardHandlerUnregister(Key);
 #define HAS 0xBF7F4C4E327D05E8ULL
 #define CAM 0x13D4BE90ACAD1FDAULL
 #define BLIPPOS 0x684259FCDFE3CE68ULL
-#define ENTITY 0xD1F0E9882BD42914ULL
+#define OFFSET 0x4F1ED7B7E7660CD7ULL
 typedef struct {float x,y,z,w;} Vec;
 typedef struct {float x,y; I id; int group; const char *type;} Point;
 static const Point pts[]={
@@ -30,7 +30,7 @@ enum {N=sizeof pts/sizeof *pts,G=sizeof groups/sizeof *groups};
 static const int ranges[]={25,50,75,100,150,250};
 static struct Prefs {I version,enabled,notify,pin,radius,mask,n,hidden[N];} opt={2,1,1,0,2,63,0,{0}};
 static BYTE hidden[N];
-static int target=-1,handle,shown=-1,page,row,menu,dirty=1,failed,pinOK,ready,valid,camOK;
+static int target=-1,handle,shown=-1,page,row,menu,dirty=1,failed,pinOK,valid;
 static Vec player;
 static float dist;
 static ULONGLONG until;
@@ -97,15 +97,33 @@ static void key(DWORD k,WORD repeat,BYTE code,BOOL ext,BOOL alt,BOOL held,BOOL u
  dirty=1;save();
 }
 static Vec readvec(void){Vec v={0};U*r=nativeCall();if(r)memcpy(&v,r,sizeof v);return v;}
+// ViceHook 0.6.1 sdk/inc/types.h: Entity occupies two full VM cells.
+// Copy both before starting another call, as the return buffer is reused.
+typedef struct {U a,b;} EntityRef;
+static const char *status="Загрузка позиции";
+static void pushEntity(EntityRef e){
+ nativePush64(e.a);nativePush64(e.b);
+}
 static int position(void){
- if(!ready)return 0;
- nativeInit(PED);I ped=nativeCall()[0];if(!ped)return 0;
- nativeInit(ENTITY);nativePush64(ped);if(!(nativeCall()[0]&255))return 0;
- nativeInit(POS);nativePush64(ped);nativePush64(0);player=readvec();
- if(!usable(player))return 0;
- if(camOK){
+ player=(Vec){0};
+ if(!nativeExists(PED)){status="Нет PLAYER_PED_ID";return 0;}
+ nativeInit(PED);U *r=nativeCall();
+ if(!r||!(r[0]|r[1])){status="Персонаж ещё не загружен";return 0;}
+ EntityRef ped={r[0],r[1]};
+ if(nativeExists(POS)){
+  nativeInit(POS);pushEntity(ped);nativePush64(0);player=readvec();
+ }
+ if(!usable(player)&&nativeExists(OFFSET)){
+  // The entity's local origin transformed to world space.
+  nativeInit(OFFSET);pushEntity(ped);nativePush64(0);nativePush64(0);
+  player=readvec();
+ }
+ if(!usable(player)){status="Нет позиции персонажа";return 0;}
+ if(nativeExists(CAM)){
   nativeInit(CAM);Vec cam=readvec();
-  if(usable(cam)&&delta(cam,player)>sq(120))return 0;
+  if(usable(cam)&&delta(cam,player)>sq(120)){
+   status="Камера далеко от персонажа";return 0;
+  }
  }
  return 1;
 }
@@ -150,10 +168,10 @@ static void panel(void){
  float x=.045f,y=.089f,w=.307f,h=.236f+n*.035f;
  drawRect(x,y,w,h,BG);drawRect(x,y,w,.004f,MINT);
  drawText(page?"Фильтры":"Рядом",x+.014f,y+.014f,.029f,WHITE,0);
- drawText("LEONIDA   /   F5",x+w-.014f,y+.02f,.015f,MINT,2);
+ drawText("1.0.1   /   F5",x+w-.014f,y+.02f,.015f,MINT,2);
  drawRect(x+.009f,y+.061f,w-.018f,.063f,0x1B2C40ff);
  if(target>=0)snprintf(s,sizeof s,"%s    %.0f м   %s",pts[target].type,dist,direction());
- else snprintf(s,sizeof s,"%s",!opt.enabled?"Поиск выключен":!valid?"Жду координаты игрока":"В радиусе поиска ничего нет");
+ else snprintf(s,sizeof s,"%s",!opt.enabled?"Поиск выключен":!valid?status:"В радиусе поиска ничего нет");
  drawText(s,x+.017f,y+.067f,.018f,MINT,0);
  snprintf(s,sizeof s,"X %.0f    Y %.0f      /      Скрыто %u",player.x,player.y,opt.n);
  drawText(s,x+.017f,y+.094f,.014f,MUTED,0);
@@ -179,8 +197,7 @@ static void panel(void){
  drawText(failed?"Ошибка записи настроек":"5   Принять           0   Назад",x+.016f,y+h-.04f,.015f,failed?0xff9385ff:MUTED,0);
 }
 static void run(void){
- load();ready=nativeExists(PED)&&nativeExists(POS)&&nativeExists(ENTITY);
- camOK=nativeExists(CAM);
+ load();
  pinOK=nativeExists(ADD)&&nativeExists(DEL)&&nativeExists(HAS)&&nativeExists(BLIPPOS);
  ULONGLONG due=0,cooldown=0;
  for(;;){
