@@ -13,12 +13,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify Windows plugin and publish version 1.0.1
+      - name: Verify Windows plugin and publish version 1.1.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo 'e4feb52e45b61a06b6c718de612ecdeec6439644c0670d56ddcb4b44b33008a8  LeonidaFinder.asi' | sha256sum --check
-          zip -q LeonidaFinder-1.0.1.zip LeonidaFinder.asi README.md LICENSE
-          if gh release view v1.0.1 >/dev/null 2>&1; then exit 0; fi
-          unzip -tq LeonidaFinder-1.0.1.zip
-          gh release create v1.0.1 LeonidaFinder-1.0.1.zip --target "$GITHUB_SHA" --title "Leonida Finder 1.0.1" --notes "Исправлено чтение позиции персонажа. Vodka / ViceHook 0.6.1 x64. GTABase, F5, Num 8/2/4/6/5/0. Распакуйте ASI рядом с ViceHook.dll. В игре не проверено."
+          echo 'bc8be8477c2650e59e3ad324a585e97bd6d15642010ee8aa64d5baafff4df695  LeonidaFinder.asi' | sha256sum --check
+          zip -q LeonidaFinder-1.1.0.zip LeonidaFinder.asi README.md LICENSE ICONS-LICENSE.txt
+          if gh release view v1.1.0 >/dev/null 2>&1; then exit 0; fi
+          unzip -tq LeonidaFinder-1.1.0.zip
+          gh release create v1.1.0 LeonidaFinder-1.1.0.zip --target "$GITHUB_SHA" --title "Leonida Finder 1.1.0" --notes "F6 — карта и находки. F7 — метки, включая авто 15 м. До 10 м подсказки остаются на экране. Vodka / ViceHook 0.6.1 x64. GTABase, F5, Num 8/2/4/6/5/0. Распакуйте ASI рядом с ViceHook.dll. В игре не проверено."

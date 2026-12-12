@@ -12,3 +12,5 @@ nativeInit
 nativePush64
 nativeCall
 nativeExists
+createTexture
+drawImage

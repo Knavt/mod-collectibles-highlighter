@@ -32,6 +32,8 @@ labels="""карточка
 table={}
 for j,(g,l) in enumerate(zip(groups,labels,strict=True)):
  for k,t in zip(g.split(),l.split('|'),strict=True): table[k]=(j,t)
+import re
+types=re.findall(r'"([^"]+)"',open("symbols.inc").read())
 rows=[];seen=set()
 for a in json.load(open(sys.argv[1],encoding='utf8')):
  x,y=float(a['x']),float(a['y'])
@@ -40,5 +42,5 @@ for a in json.load(open(sys.argv[1],encoding='utf8')):
  key=zlib.crc32(a['id'].encode())
  if not key or key in seen: raise ValueError('duplicate ID')
  seen.add(key)
- rows.append('{%.3ff,%.3ff,%du,%d,"%s"},'%(x,y,key,j,t))
+ rows.append('{%.3ff,%.3ff,%du,%d,"%s",%d},'%(x,y,key,j,t,types.index(c)))
 open("points.inc","w",encoding="utf8").write("\n".join(rows)+"\n")
