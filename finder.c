@@ -34,9 +34,27 @@ static const char *groups[]={"Карточки","Коллекции и журн�
 enum {N=sizeof pts/sizeof *pts,G=sizeof groups/sizeof *groups};
 static const int ranges[]={25,50,75,100,150,250};
 static struct Prefs {I version,enabled,notify,pin,radius,mask,n,hidden[N];} opt={3,1,1,0,2,63,0,{0}};
-static BYTE hidden[N];
-static int target=-1,page,row,menu,dirty=1,failed,pinOK,valid;
 static Vec player;
+static BYTE hidden[N];
+static I autoCards;
+static const struct {I id;float z;} elevations[]={
+#include "heights.inc"
+};
+static float altitude[N];
+static int totals[G],found[G];
+static void initStats(void){
+ for(int i=0;i<N;i++){
+  int g=pts[i].group;totals[g]++;found[g]+=hidden[i];
+  for(size_t j=0;j<sizeof elevations/sizeof *elevations;j++)
+   if(elevations[j].id==pts[i].id){altitude[i]=elevations[j].z;break;}
+ }
+}
+static const char*level(int i){
+ if(!altitude[i])return "";
+ float dz=altitude[i]-player.z;
+ return dz>=3?"выше":dz<=-3?"ниже":"";
+}
+static int target=-1,page,row,menu,dirty=1,failed,pinOK,valid;
 static float dist;
 
 static int usable(Vec v){
@@ -86,16 +104,16 @@ static int nearest(Vec v){
 static const char *modes[]={"Выкл","Ближайшая","Авто 15 м","Все рядом"};
 static void hidePoint(int i){
  if(i<0||hidden[i]||opt.n>=N||dirty)return;
- hidden[i]=1;opt.hidden[opt.n++]=pts[i].id;selected=-1;note("Найдено");
+ hidden[i]=1;found[pts[i].group]++;opt.hidden[opt.n++]=pts[i].id;selected=-1;note("Найдено");
 }
 static void undo(void){
  if(!opt.n)return;
- --opt.n;for(int i=0;i<N;i++)if(pts[i].id==opt.hidden[opt.n]){hidden[i]=0;selected=i;break;}
+ --opt.n;for(int i=0;i<N;i++)if(pts[i].id==opt.hidden[opt.n]){hidden[i]=0;found[pts[i].group]--;selected=i;break;}
  note("Отметка снята");
 }
 static void save(void){
  FILE*f=_wfopen(path,L"wb");failed=!f;
- if(f){failed=fwrite(&opt,sizeof opt,1,f)!=1;failed|=fclose(f)!=0;}
+ if(f){failed=fwrite(&opt,sizeof opt,1,f)!=1||fwrite(&autoCards,sizeof autoCards,1,f)!=1;failed|=fclose(f)!=0;}
 }
 static void load(void){
  DWORD n=GetModuleFileNameW(mod,path,MAX_PATH);
@@ -105,6 +123,7 @@ static void load(void){
  static struct Prefs t;
  if(fread(&t,sizeof t,1,f)==1&&(t.version==2||t.version==3)&&t.n<=N&&t.radius<6&&t.pin<4){
   if(t.version==2){t.version=3;t.pin=0;}opt=t;
+  if(fread(&autoCards,sizeof autoCards,1,f)!=1||autoCards>1)autoCards=0;
   for(I j=0;j<t.n;j++)for(int i=0;i<N;i++)if(pts[i].id==t.hidden[j]){hidden[i]=1;break;}
  }
  fclose(f);
@@ -129,7 +148,7 @@ static void key(DWORD k,WORD repeat,BYTE code,BOOL ext,BOOL alt,BOOL held,BOOL u
   dirty=1;save();return;
  }
  if(!menu)return;
- int rows=page?G+1:7;
+ int rows=page?G+1:8;
  switch(k){
  case VK_NUMPAD0:case VK_GAMEPAD_B:if(page){page=0;row=4;}else menu=0;return;
  case VK_NUMPAD8:case VK_GAMEPAD_DPAD_UP:row=(row+rows-1)%rows;return;
@@ -150,6 +169,7 @@ static void key(DWORD k,WORD repeat,BYTE code,BOOL ext,BOOL alt,BOOL held,BOOL u
  case 4:if(ok||!left){page=1;row=0;}return;
  case 5:if(ok){menu=0;radar=1;selected=target;requestMap=0;dirty=1;}return;
  case 6:if(ok)undo();break;
+ case 7:autoCards^=1;break;
  }
  dirty=1;save();
 }
@@ -161,12 +181,51 @@ static const char *status="Загрузка позиции";
 static void pushEntity(EntityRef e){
  nativePush64(e.a);nativePush64(e.b);
 }
+// One row per GTABase card series, indexed by symbols.inc, item IDs from ragetools/vi-data.
+static const I series[][36]={
+#include "cards.inc"
+};
+_Static_assert(sizeof series/sizeof *series==18,"card sets");
+#define INV 0x5C09919CEC2DCB5DULL
+#define QTY 0x0368842118780FA2ULL
+static EntityRef current;
+static int autoReady;
+static void checkPickup(ULONGLONG now){
+ static EntityRef owner;
+ static int watched=-1,lastCount,inventory;
+ static ULONGLONG lastPoll;
+ if(!autoReady||!autoCards||!valid||!opt.enabled||dirty||!count){
+  watched=-1;return;
+ }
+ if(now-lastPoll<400)return;
+ int i=-1;
+ for(int k=0;k<count&&meters[list[k]]<=12;k++){
+  int j=list[k];
+  if(pts[j].group||pts[j].icon<101||pts[j].icon>=119)continue;
+  if(altitude[j]&&fabsf(altitude[j]-player.z)>4)continue;
+  if(i>=0){watched=-1;return;}
+  i=j;
+ }
+ if(i<0){watched=-1;return;}
+ nativeInit(INV);pushEntity(current);int inv=(int)nativeCall()[0];
+ if(inv<=0){watched=-1;return;}
+ int total=0;
+ const I*items=series[pts[i].icon-101];
+ for(int j=0;j<36&&items[j];j++){
+  nativeInit(QTY);nativePush64((I)inv);nativePush64(items[j]);nativePush64(1);
+  int q=(int)nativeCall()[0];if(q<0||q>999){watched=-1;return;}total+=q;
+ }
+ int got=watched==i&&owner.a==current.a&&owner.b==current.b&&inventory==inv&&
+         now-lastPoll<=1300&&meters[i]<=6&&total==lastCount+1;
+ lastPoll=now;lastCount=total;inventory=inv;owner=current;watched=i;
+ if(got&&opt.n<N){hidePoint(i);note("Карточка найдена • F6 / 7 отмена");save();watched=-1;nearest(player);}
+}
 static int position(void){
  player=(Vec){0};
  if(!nativeExists(PED)){status="Нет PLAYER_PED_ID";return 0;}
  nativeInit(PED);U *r=nativeCall();
  if(!r||!(r[0]|r[1])){status="Персонаж ещё не загружен";return 0;}
- EntityRef ped={r[0],r[1]};
+ EntityRef ped={r[0],r[1]};current=ped;
  if(nativeExists(POS)){
   nativeInit(POS);pushEntity(ped);nativePush64(0);player=readvec();
  }
@@ -228,7 +287,7 @@ static void mark(void){
  int made=0;
  for(int j=0;j<n&&made<4;j++)if(!next[j].h){
   int i=list[j];const Point*p=pts+i;
-  Vec v={p->x,p->y,player.z,0};U a[2];memcpy(a,&v,16);
+  Vec v={p->x,p->y,altitude[i]?altitude[i]:player.z,0};U a[2];memcpy(a,&v,16);
   nativeInit(ADD);nativePush64(0x1857a152);nativePush64(a[0]);nativePush64(a[1]);
   int h=nativeCall()[0];if(!h)break;
   Pin b={i,h};if(!owned(b)){drop(h);break;}
@@ -291,7 +350,7 @@ static void notices(ULONGLONG now){
   icon(pts[i].icon,.698f,y+.038f,.049f);
   snprintf(s,sizeof s,"Рядом есть %s",pts[i].type);
   drawText(s,.721f,y+.009f,.017f,WHITE,0);
-  snprintf(s,sizeof s,"%.1f м   %s    %s",meters[i],bearing(i),heat(i));
+  snprintf(s,sizeof s,"%.1f м   %s   %s   %s",meters[i],bearing(i),level(i),heat(i));
   drawText(s,.721f,y+.04f,.017f,c,0);
   drawText("F6",.965f,y+.041f,.014f,MUTED,2);
  }
@@ -329,7 +388,7 @@ static void localMap(void){
   if(i==selected)drawRect(.499f,top,.36f,.058f,0x22414Dff);
   icon(pts[i].icon,.518f,top+.029f,.04f);
   drawText(pts[i].type,.538f,top+.006f,.017f,WHITE,0);
-  snprintf(s,sizeof s,"X %.0f   Y %.0f",pts[i].x,pts[i].y);
+  snprintf(s,sizeof s,"X %.0f   Y %.0f   %s",pts[i].x,pts[i].y,level(i));
   drawText(s,.538f,top+.031f,.013f,MUTED,0);
   snprintf(s,sizeof s,"%.1f м   %s",meters[i],bearing(i));
   drawText(s,.85f,top+.016f,.017f,MINT,2);
@@ -343,18 +402,18 @@ static void localMap(void){
 static const char*onoff(int b){return b?"Вкл":"Выкл";}
 static void panel(void){
  blockGameInput(3);
- char s[160],value[48];int n=page?G+1:7;
- float x=.045f,y=.089f,w=.307f,h=.236f+n*.035f;
+ char s[160],value[48];int n=page?G+1:8;
+ float x=.045f,y=.089f,w=page?.395f:.32f,h=.236f+n*.035f;
  drawRect(x,y,w,h,BG);drawRect(x,y,w,.004f,MINT);
  drawText(page?"Фильтры":"Рядом",x+.014f,y+.014f,.029f,WHITE,0);
- drawText("1.1.0   /   F5",x+w-.014f,y+.02f,.015f,MINT,2);
+ drawText("1.2.0   /   F5",x+w-.014f,y+.02f,.015f,MINT,2);
  drawRect(x+.009f,y+.061f,w-.018f,.063f,0x1B2C40ff);
- if(target>=0)snprintf(s,sizeof s,"%s    %.0f м   %s",pts[target].type,dist,bearing(target));
+ if(target>=0)snprintf(s,sizeof s,"%s   %.0f м  %s  %s",pts[target].type,dist,bearing(target),level(target));
  else snprintf(s,sizeof s,"%s",!opt.enabled?"Поиск выключен":!valid?status:"В радиусе поиска ничего нет");
  drawText(s,x+.017f,y+.067f,.018f,MINT,0);
  snprintf(s,sizeof s,"X %.0f    Y %.0f      /      Скрыто %u",player.x,player.y,opt.n);
  drawText(s,x+.017f,y+.094f,.014f,MUTED,0);
- const char*titles[]={"Поиск","Радиус","Уведомления","Мини-карта","Фильтры","Карта и находки","Вернуть последнюю"};
+ const char*titles[]={"Поиск","Радиус","Уведомления","Мини-карта","Фильтры","Карта и находки","Вернуть последнюю","Авто • карточки (тест)"};
  for(int i=0;i<n;i++){
   const char *title=page?(i?groups[i-1]:"Все категории"):titles[i];
   const char *v="";
@@ -367,23 +426,30 @@ static void panel(void){
    case 4:snprintf(value,sizeof value,"%d / %d  >",__builtin_popcount(opt.mask),G);v=value;break;
    case 5:v="F6  >";break;
    case 6:v=opt.n?"Num 5":"-";break;
+   case 7:v=autoReady?onoff(autoCards):"Недоступно";break;
+  }
+  if(page&&i){
+   int g=i-1;
+   snprintf(value,sizeof value,"%d/%d   %d%%    %s",found[g],totals[g],totals[g]?100*found[g]/totals[g]:0,v);v=value;
   }
   float yy=y+.138f+i*.035f;
   if(i==row){drawRect(x+.009f,yy-.004f,w-.018f,.033f,0x22414Dff);drawRect(x+.009f,yy-.004f,.002f,.033f,MINT);}
   if(page&&i)icon(TYPES+i-1,x+.025f,yy+.012f,.029f);
-  drawText(title,x+(page&&i?.041f:.017f),yy,.018f,WHITE,0);drawText(v,x+w-.017f,yy,.017f,i==row?MINT:MUTED,2);
+  drawText(title,x+(page&&i?.041f:.017f),yy,.018f,WHITE,0);drawText(v,x+w-.017f,yy,page?.015f:.017f,i==row?MINT:MUTED,2);
  }
  drawText("8 / 2   Выбор       4 / 6   Изменить",x+.016f,y+h-.067f,.015f,MUTED,0);
  drawText(failed?"Ошибка записи настроек":"5   Принять           0   Назад",x+.016f,y+h-.04f,.015f,failed?0xff9385ff:MUTED,0);
 }
 static void run(void){
- load();loadIcons();
+ load();initStats();loadIcons();
+ autoReady=nativeExists(INV)&&nativeExists(QTY);
  pinOK=nativeExists(ADD)&&nativeExists(DEL)&&nativeExists(HAS)&&nativeExists(BLIPPOS);
  ULONGLONG due=0;
  for(;;){
   ULONGLONG now=GetTickCount64();
   if(dirty||now>=due){
-   valid=position();int next=valid?nearest(player):-1;
+   valid=position();nearest(valid?player:(Vec){0});
+   checkPickup(now);int next=count?list[0]:-1;
    target=next;
    if(requestMap&&valid&&radar){selectGPS();requestMap=0;}
    mark();dirty=0;due=now+200;
