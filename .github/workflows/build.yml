@@ -2,7 +2,7 @@ name: Leonida Finder release
 on:
   push:
     branches: [main]
-    paths: ['LeonidaFinder.asi']
+    paths: ['LeonidaFinder.asi', '.github/workflows/build.yml']
   workflow_dispatch:
 permissions:
   contents: write
@@ -19,4 +19,6 @@ jobs:
         run: |
           echo '862160ab58720314473172f27d062afab6372e9701a46c5aefcd88ee37d60d5c  LeonidaFinder.asi' | sha256sum --check
           zip -q LeonidaFinder-1.0.0.zip LeonidaFinder.asi README.md LICENSE
+          if gh release view v1.0.0 >/dev/null 2>&1; then exit 0; fi
+          unzip -tq LeonidaFinder-1.0.0.zip
           gh release create v1.0.0 LeonidaFinder-1.0.0.zip --target "$GITHUB_SHA" --title "Leonida Finder 1.0.0" --notes "Vodka / ViceHook 0.6.1 x64. GTABase, F5, Num 8/2/4/6/5/0. Распакуйте ASI рядом с ViceHook.dll. В игре не проверено."
